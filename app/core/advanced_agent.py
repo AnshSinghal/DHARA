@@ -8,6 +8,7 @@ from app.core.custom_retriever import HybridRetriever, RetrieverConfig
 import json
 import logging
 import os
+import re
 import time
 import dotenv
 
@@ -29,7 +30,25 @@ class LegalAgentState(TypedDict):
     confidence_score: float
     iteration_count: int
     needs_more_analysis: bool
+    review_notes: str
 
+
+# Quality check settings. An answer starts at 1.0 and loses points for each problem.
+PASS_MARK = 0.6
+MAX_ITERATIONS = 3
+MIN_ANSWER_CHARS = 400
+
+# Names a statute ("Section 498A", "Article 21") or a case ("Arnesh Kumar v. State of Bihar")
+AUTHORITY_PATTERN = re.compile(
+    r"\b(?:Sections?|Sec\.|Articles?|Art\.|Order|Rule)\s+\d+|\b[A-Z][\w.&']*\s+(?:v\.?|vs\.?|versus)\s+[A-Z]"
+)
+FALLBACK_MARKERS = ("complete synthesis unavailable", "unable to generate comprehensive answer")
+NOT_ENOUGH_PATTERN = re.compile(
+    r"(?:does not|doesn't|do not|don't)\s+(?:contain|provide|have|include)\s+(?:sufficient|enough)"
+    r"|insufficient\s+(?:context|information)"
+    r"|not\s+enough\s+(?:context|information)",
+    re.IGNORECASE,
+)
 
 
 class AdvancedLegalAgent:
@@ -291,6 +310,10 @@ class AdvancedLegalAgent:
             if len(additional_context) > 1000:
                 additional_context = additional_context[:1000] + "..."
                 logger.info("Truncated additional context to prevent token limit issues")
+
+            # On a second or third pass, say why the last answer was sent back
+            if state.get("review_notes"):
+                additional_context = f"The previous answer was sent back. Fix this: {state['review_notes']}\n\n{additional_context}"
             
             logger.info("Invoking BasicLegalQueryTool with hybrid retrieval")
             query_start_time = time.time()
@@ -345,6 +368,13 @@ class AdvancedLegalAgent:
             
             logger.info(f"Synthesizing final analysis - Iteration: {iteration + 1}")
             logger.info(f"Analysis components - Query analysis: {len(query_analysis)} chars, Basic answer: {len(basic_answer)} chars")
+
+            # If the judgments don't cover the question, pass that answer on unchanged.
+            # Asking for a five-part analysis here would push the model to fill the gap.
+            if NOT_ENOUGH_PATTERN.search(basic_answer):
+                state["final_analysis"] = basic_answer
+                state["messages"] = (state.get("messages") or []) + [AIMessage(content="Not enough in the judgments to answer")]
+                return state
             
             # Create synthesis prompt
             logger.info("Constructing comprehensive synthesis prompt")
@@ -367,6 +397,8 @@ class AdvancedLegalAgent:
             Ensure the response is well-structured, professional, and actionable.
             The basic legal answer already includes context from relevant cases - incorporate this effectively.
             """
+            if state.get("review_notes"):
+                synthesis_prompt += f"\nThe previous version was sent back. Fix this: {state['review_notes']}\n"
             
             # Generate final synthesis
             logger.info("Invoking LLM for final analysis synthesis")
@@ -423,83 +455,42 @@ class AdvancedLegalAgent:
         return state
     
     def quality_check(self, state: LegalAgentState) -> LegalAgentState:
-        """Check if the analysis is comprehensive enough with detailed quality assessment"""
-        logger.info("Starting quality assessment of legal analysis")
-        start_time = time.time()
-        
-        try:
-            final_analysis = state.get("final_analysis", "")
-            basic_answer = state.get("basic_answer", "")
-            iteration_count = state.get("iteration_count", 0)
-            
-            logger.info(f"Quality check - Iteration: {iteration_count + 1}")
-            logger.info(f"Analysis lengths - Final: {len(final_analysis)} chars, Basic: {len(basic_answer)} chars")
-            
-            # Comprehensive confidence calculation
-            logger.info("Calculating analysis confidence score")
-            confidence = 0.6  # Base confidence score
-            
-            # Length-based quality indicators
-            if len(final_analysis) > 800:
-                confidence += 0.15
-                logger.info("High quality: Final analysis length exceeds 800 characters")
-            elif len(final_analysis) > 400:
-                confidence += 0.08
-                logger.info("Medium quality: Final analysis length exceeds 400 characters")
-            
-            if len(basic_answer) > 500:
-                confidence += 0.15
-                logger.info("High quality: Basic answer length exceeds 500 characters")
-            elif len(basic_answer) > 250:
-                confidence += 0.08
-                logger.info("Medium quality: Basic answer length exceeds 250 characters")
-            
-            # Content quality indicators
-            quality_indicators = [
-                ("legal", "Legal terminology present"),
-                ("section", "Statutory references found"),
-                ("case", "Case law references found"),
-                ("court", "Court references found"),
-                ("provision", "Legal provisions mentioned")
-            ]
-            
-            content_to_check = (final_analysis + " " + basic_answer).lower()
-            found_indicators = 0
-            
-            for indicator, description in quality_indicators:
-                if indicator in content_to_check:
-                    found_indicators += 1
-                    confidence += 0.02
-                    logger.info(f"Quality indicator found: {description}")
-            
-            # Cap confidence at 1.0
-            final_confidence = min(confidence, 1.0)
-            
-            # Update state
-            state["confidence_score"] = final_confidence
-            state["iteration_count"] = iteration_count + 1
-            state["needs_more_analysis"] = False
-            
-            total_time = time.time() - start_time
-            
-            logger.info(f"Quality assessment completed successfully")
-            logger.info(f"Performance metrics - Assessment time: {total_time:.3f}s")
-            logger.info(f"Quality metrics - Final confidence: {final_confidence:.3f}, Quality indicators found: {found_indicators}/{len(quality_indicators)}")
-            logger.info(f"Decision: Analysis deemed sufficient, proceeding to completion")
-            
-            return state
-            
-        except Exception as e:
-            total_time = time.time() - start_time
-            logger.error(f"Quality assessment failed after {total_time:.3f}s: {str(e)}")
-            
-            # Fallback quality assessment
-            state["confidence_score"] = 0.7  # Default moderate confidence
-            state["iteration_count"] = state.get("iteration_count", 0) + 1
-            state["needs_more_analysis"] = False
-            
-            logger.warning(f"Using fallback confidence score: 0.7")
-            return state
+        """Send an answer back if it is empty, a fallback, or names no section or case"""
+        iteration_count = state.get("iteration_count", 0) + 1
+        final_analysis = state.get("final_analysis", "") or ""
+        basic_answer = state.get("basic_answer", "") or ""
+
+        confidence = 1.0
+        problems = []
+
+        if not final_analysis.strip():
+            confidence = 0.0
+            problems.append("The answer is empty.")
+        elif NOT_ENOUGH_PATTERN.search(final_analysis):
+            # Saying "the judgments don't cover this" is a valid answer. Asking again
+            # would only push the model to make something up.
+            confidence = PASS_MARK
+        else:
+            if any(marker in f"{final_analysis} {basic_answer}".lower() for marker in FALLBACK_MARKERS):
+                confidence -= 0.6
+                problems.append("The last step failed and returned a fallback text.")
+            if len(final_analysis.strip()) < MIN_ANSWER_CHARS:
+                confidence -= 0.5
+                problems.append(f"The answer is under {MIN_ANSWER_CHARS} characters.")
+            if not AUTHORITY_PATTERN.search(final_analysis):
+                confidence -= 0.5
+                problems.append("The answer names no section, article or case.")
+
+        state["confidence_score"] = max(confidence, 0.0)
+        state["iteration_count"] = iteration_count
+        state["needs_more_analysis"] = state["confidence_score"] < PASS_MARK
+        state["review_notes"] = " ".join(problems)
+
+        logger.info(
+            f"Quality check - pass {iteration_count}/{MAX_ITERATIONS}, "
+            f"score {state['confidence_score']:.2f}, problems: {state['review_notes'] or 'none'}"
+        )
+        return state
 
     def should_continue(self, state: LegalAgentState) -> str:
         """Decide whether to continue analysis or finish with detailed workflow decision logging"""
@@ -514,8 +505,8 @@ class AdvancedLegalAgent:
             logger.info(f"Workflow decision parameters - Iteration: {iteration_count}, Confidence: {confidence_score:.3f}, Needs more: {needs_more_analysis}")
             
             # Decision logic with comprehensive logging
-            max_iterations = 3
-            min_confidence = 0.6
+            max_iterations = MAX_ITERATIONS
+            min_confidence = PASS_MARK
             
             if iteration_count >= max_iterations:
                 decision = "finish"
@@ -576,7 +567,8 @@ class AdvancedLegalAgent:
                 final_analysis="",
                 confidence_score=0.0,
                 iteration_count=0,
-                needs_more_analysis=True
+                needs_more_analysis=True,
+                review_notes=""
             )
             
             logger.info("Workflow state initialized successfully")

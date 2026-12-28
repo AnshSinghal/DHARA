@@ -184,7 +184,7 @@ Instructions:
 4. Provide practical implications and procedural aspects
 5. Highlight key legal principles involved
 6. Be precise, professional, and well-structured
-7. If the retrieved context doesn't contain sufficient information, clearly state this and provide general legal guidance
+7. If the retrieved context does not contain enough information to answer, say so clearly and stop there. Do not fill the gap with general guidance
 
 
 Provide a detailed legal analysis and answer:"""
